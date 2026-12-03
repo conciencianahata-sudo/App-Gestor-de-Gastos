@@ -1489,7 +1489,7 @@ function Presupuesto({ S, upd, setModal, dc }) {
   );
 }
 
-function Reportes({ S, dc }) {
+function Reportes({ S, dc, upd }) {
   const [mode, setMode] = React.useState("monthly");
   const [y1, setY1] = React.useState(new Date().getFullYear().toString());
   const [y2, setY2] = React.useState((new Date().getFullYear() - 1).toString());
@@ -1518,7 +1518,22 @@ function Reportes({ S, dc }) {
     return { cat, total: txs.reduce((s, x) => s + cv(x), 0) };
   }).filter(x => x.total > 0).sort((a, b) => b.total - a.total);
   const d1 = monthly(y1);
-  const d2 = monthly(y2);
+  // Datos de gestiones pasadas (S.history): se usan SOLO en "Comparar años".
+  // No son transacciones: no afectan saldos, registros, presupuestos ni otros gráficos.
+  const history = S.history || {};
+  const thisYear = new Date().getFullYear();
+  const [cy1, setCy1] = React.useState(String(thisYear));
+  const [cy2, setCy2] = React.useState(String(thisYear - 1));
+  const [showHist, setShowHist] = React.useState(false);
+  const compareYears = [...new Set([...years, ...Object.keys(history), String(thisYear), String(thisYear - 1)])].sort().reverse();
+  const compareData = yr => monthly(yr).map((m, i) => {
+    const h = history[yr]?.months[i];
+    if (!h) return m;
+    const cur = history[yr].currencyId;
+    const inc = cvt(h.inc, cur, dcId, S.currencies);
+    const exp = cvt(h.exp, cur, dcId, S.currencies);
+    return { ...m, inc, exp, net: inc - exp };
+  });
   return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 16 } },
     React.createElement("div", { style: { display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center" } },
       [["monthly", "Mensual"], ["compare", "Comparar años"], ["category", "Categorías"], ["custom", "Período"]].map(([id, lbl]) =>
@@ -1538,14 +1553,92 @@ function Reportes({ S, dc }) {
     mode === "compare" && React.createElement("div", { style: st.card },
       React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, marginBottom: 20, flexWrap: "wrap" } },
         React.createElement("span", { style: { fontWeight: 500 } }, "Comparar"),
-        React.createElement("select", { value: y1, onChange: e => setY1(e.target.value), style: { ...st.select, width: 90, colorScheme: C.bg === "#141414" ? "dark" : "light" } }, years.map(y => React.createElement("option", { key: y, value: y }, y))),
+        React.createElement("select", { value: cy1, onChange: e => setCy1(e.target.value), style: { ...st.select, width: 90 } }, compareYears.map(y => React.createElement("option", { key: y, value: y }, y))),
         React.createElement("span", { style: { color: C.muted } }, "vs"),
-        React.createElement("select", { value: y2, onChange: e => setY2(e.target.value), style: { ...st.select, width: 90, colorScheme: C.bg === "#141414" ? "dark" : "light" } }, years.map(y => React.createElement("option", { key: y, value: y }, y)))
+        React.createElement("select", { value: cy2, onChange: e => setCy2(e.target.value), style: { ...st.select, width: 90 } }, compareYears.map(y => React.createElement("option", { key: y, value: y }, y))),
+        React.createElement("button", { onClick: () => setShowHist(v => !v), title: "Registrar años anteriores", style: { ...st.btnPri, marginLeft: "auto", fontSize: 16, padding: "4px 12px" } }, showHist ? "✕" : "+")
       ),
-      React.createElement(CompareChart, { d1, d2, y1, y2, dcId, currencies: S.currencies })
+      showHist && React.createElement(HistoryForm, { S, upd, dcId, onSaved: yr => { if (yr !== cy1) setCy2(yr); setShowHist(false); } }),
+      React.createElement(CompareChart, { d1: compareData(cy1), d2: compareData(cy2), y1: cy1, y2: cy2, dcId, currencies: S.currencies })
     ),
     mode === "category" && React.createElement(CatReport, { catData, y1, setY1, years, dcId, S }),
     mode === "custom" && React.createElement(CustomReport, { S, from, setFrom, to, setTo, isExcl, cv, catData, dcId })
+  );
+}
+// Registro manual de ingresos y egresos mensuales de años anteriores (solo para comparar)
+function HistoryForm({ S, upd, dcId, onSaved }) {
+  const lastYear = new Date().getFullYear() - 1;
+  const load = yr => {
+    const saved = S.history?.[yr];
+    return {
+      year: yr,
+      currencyId: saved?.currencyId || dcId,
+      months: Array.from({ length: 12 }, (_, i) => {
+        const m = saved?.months[i];
+        return { inc: m ? String(m.inc) : "", exp: m ? String(m.exp) : "" };
+      })
+    };
+  };
+  const [form, setForm] = React.useState(() => load(String(lastYear)));
+  const [confirmDel, setConfirmDel] = React.useState(false);
+  const exists = !!S.history?.[form.year];
+  const num = v => Math.max(parseFloat(v) || 0, 0);
+  const filled = m => m.inc !== "" || m.exp !== "";
+  const signed = n => (n < 0 ? "-" : "") + fmt(n, form.currencyId, S.currencies);
+  const total = form.months.reduce((s, m) => s + num(m.inc) - num(m.exp), 0);
+  const setMonth = (i, k, v) => setForm(p => ({ ...p, months: p.months.map((m, j) => j === i ? { ...m, [k]: v } : m) }));
+  const canSave = exists || form.months.some(filled);
+  const save = () => {
+    if (!canSave) return;
+    upd(s => {
+      const h = { ...(s.history || {}) };
+      if (form.months.some(filled)) h[form.year] = { currencyId: form.currencyId, months: form.months.map(m => filled(m) ? { inc: num(m.inc), exp: num(m.exp) } : null) };
+      else delete h[form.year];
+      s.history = h;
+    });
+    onSaved(form.year);
+  };
+  const remove = () => {
+    upd(s => { if (s.history) delete s.history[form.year]; });
+    setForm(p => ({ ...p, months: p.months.map(() => ({ inc: "", exp: "" })) }));
+    setConfirmDel(false);
+  };
+  const cols = { display: "grid", gridTemplateColumns: "34px minmax(0,1fr) minmax(0,1fr) minmax(0,1fr)", gap: 6, alignItems: "center" };
+  const head = t => React.createElement("span", { style: { fontSize: 10, color: C.muted, textTransform: "uppercase" } }, t);
+  const field = (i, k) => React.createElement("input", { type: "number", inputMode: "decimal", min: "0", step: "any", placeholder: "0", value: form.months[i][k], onChange: e => setMonth(i, k, e.target.value), style: { ...st.input, padding: "6px 8px", textAlign: "right" } });
+  return React.createElement("div", { style: { marginBottom: 20, padding: 12, background: C.bg, border: `1px solid ${C.border}`, borderRadius: 8, display: "flex", flexDirection: "column", gap: 8 } },
+    React.createElement("div", { style: { fontWeight: 500, fontSize: 13 } }, "Datos de años anteriores"),
+    React.createElement("div", { style: { fontSize: 11, color: C.muted } }, "Solo se usan para comparar años. No modifican saldos ni registros. En los meses que llenes, estas cifras reemplazan en la comparación a las de la app."),
+    React.createElement("div", { style: { display: "flex", gap: 8 } },
+      React.createElement("select", { value: form.year, onChange: e => { setForm(load(e.target.value)); setConfirmDel(false); }, style: st.select },
+        Array.from({ length: 20 }, (_, i) => String(lastYear - i)).map(y => React.createElement("option", { key: y, value: y }, y, S.history?.[y] ? " ✓" : ""))
+      ),
+      React.createElement("select", { value: form.currencyId, onChange: e => setForm(p => ({ ...p, currencyId: e.target.value })), style: st.select },
+        S.currencies.map(c => React.createElement("option", { key: c.id, value: c.id }, c.icon, " ", c.code))
+      )
+    ),
+    React.createElement("div", { style: cols }, head("Mes"), head("Ingresos"), head("Egresos"), head("Neto")),
+    form.months.map((m, i) => {
+      const net = num(m.inc) - num(m.exp);
+      return React.createElement("div", { key: form.year + "-" + i, style: cols },
+        React.createElement("span", { style: { fontSize: 12 } }, MONTHS_FULL[i].slice(0, 3)),
+        field(i, "inc"),
+        field(i, "exp"),
+        React.createElement("span", { style: { fontSize: 12, textAlign: "right", overflow: "hidden", textOverflow: "ellipsis", color: !filled(m) ? C.muted : net >= 0 ? C.green : C.red } }, filled(m) ? signed(net) : "—")
+      );
+    }),
+    React.createElement("div", { style: { display: "flex", justifyContent: "space-between", fontSize: 13, fontWeight: 500, paddingTop: 6, borderTop: `1px solid ${C.border}` } },
+      React.createElement("span", null, "Neto ", form.year),
+      React.createElement("span", { style: { color: total >= 0 ? C.green : C.red } }, signed(total))
+    ),
+    React.createElement("button", { onClick: save, disabled: !canSave, style: { ...st.btnPri, opacity: canSave ? 1 : 0.4 } }, "Guardar ", form.year),
+    exists && (confirmDel
+      ? React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center" } },
+          React.createElement("span", { style: { flex: 1, fontSize: 12, color: C.red } }, "¿Eliminar los datos de ", form.year, "?"),
+          React.createElement("button", { onClick: remove, style: { ...st.btn, color: C.red, borderColor: C.red } }, "Sí"),
+          React.createElement("button", { onClick: () => setConfirmDel(false), style: st.btn }, "No")
+        )
+      : React.createElement("button", { onClick: () => setConfirmDel(true), style: { ...st.btn, color: C.red, borderColor: C.red, fontSize: 12 } }, "🗑 Eliminar datos de ", form.year))
   );
 }
 function CatReport({ catData, y1, setY1, years, dcId, S }) {
@@ -2342,47 +2435,34 @@ function Inversiones({ S, dc, accBal, accBalIn, upd }) {
     React.createElement(InvStats, { S, dc, accBal, accBalIn, upd, accs: activeAccs, label: selAcc ? selAcc.name : "Todas", color: selAcc ? selAcc.color : C.blue })
   );
 }
+// Cotizaciones en Conversiones: se ingresan y muestran como "1 USD = X unidades de la moneda".
+// Internamente se guarda rateToUSD (USD por 1 unidad), igual que en el resto de la app.
+const perUSDText = n => n.toLocaleString("es-MX", { minimumFractionDigits: 2, maximumFractionDigits: n < 1 ? 8 : 4 });
 // LocalRateEditor: edita cotizaciones locales (solo para Divisas, no toca el estado global)
 function LocalRateEditor({ cur, localRates, setLocalRates }) {
   const [edit, setEdit] = React.useState(false);
   const [val, setVal] = React.useState("");
-  const bobRate = localRates["BOB"] || 0.1449;
-  const curRate = localRates[cur.id] || cur.rateToUSD;
-  // Cuántos BOB vale 1 unidad de esta divisa
-  const bobVal = cur.id !== "BOB" ? curRate / bobRate : 1;
-  const usdVal = curRate;
-  const isCrypto = cur.type === "crypto";
-  const dispBOB = cur.id !== "BOB" ? bobVal.toFixed(isCrypto ? 4 : 2) : null;
-  const dispUSD = usdVal.toFixed(isCrypto ? 6 : 4);
+  const perUSD = 1 / (localRates[cur.id] || cur.rateToUSD);
   if (edit) {
     const n = parseFloat(val);
-    const previewUSD = n > 0 ? (n * bobRate).toFixed(4) : null;
     return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-end" } },
-      React.createElement("div", { style: { fontSize: 10, color: C.muted, marginBottom: 2 } }, "1 ", cur.code, cur.id === "BOB" ? " = ? USD" : " = ? Bs."),
+      React.createElement("div", { style: { fontSize: 10, color: C.muted, marginBottom: 2 } }, "1 USD = ? ", cur.code),
       React.createElement("div", { style: { display: "flex", gap: 4 } },
         React.createElement("input", { autoFocus: true, type: "number", value: val, onChange: e => setVal(e.target.value), style: { ...st.input, width: 100, fontSize: 13, textAlign: "right" }, step: "any", min: "0" }),
         React.createElement("button", {
           onClick: () => {
-            if (n > 0) {
-              const newRate = cur.id === "BOB" ? n : n * bobRate;
-              setLocalRates(prev => ({ ...prev, [cur.id]: newRate }));
-            }
+            if (n > 0) setLocalRates(prev => ({ ...prev, [cur.id]: 1 / n }));
             setEdit(false);
           },
           style: { ...st.btnPri, padding: "4px 8px" }
         }, "✓"),
         React.createElement("button", { onClick: () => setEdit(false), style: { ...st.btn, padding: "4px 8px" } }, "✕")
-      ),
-      cur.id !== "BOB" && previewUSD && React.createElement("div", { style: { fontSize: 10, color: C.green } }, "= $", previewUSD, " USD")
+      )
     );
   }
-  return React.createElement("div", { style: { textAlign: "right", cursor: "pointer" }, onClick: () => { setVal(dispBOB !== null ? dispBOB : dispUSD); setEdit(true); } },
-    React.createElement("div", { style: { fontSize: 13, fontWeight: 500, color: C.text } },
-      cur.id === "BOB" ? "$" + dispUSD : (dispBOB !== null ? "Bs. " + dispBOB : "$" + dispUSD)
-    ),
-    React.createElement("div", { style: { fontSize: 10, color: C.muted } },
-      cur.id === "BOB" ? "Bs. 1 ✏︎" : "= $" + dispUSD + " ✏︎"
-    )
+  return React.createElement("div", { style: { textAlign: "right", cursor: "pointer" }, onClick: () => { setVal(String(Number(perUSD.toPrecision(10)))); setEdit(true); } },
+    React.createElement("div", { style: { fontSize: 13, fontWeight: 500, color: C.text } }, cur.symbol, " ", perUSDText(perUSD)),
+    React.createElement("div", { style: { fontSize: 10, color: C.muted } }, "por 1 USD ✏︎")
   );
 }
 function Divisas({ S }) {
@@ -2397,7 +2477,7 @@ function Divisas({ S }) {
   // Divisas extra agregadas localmente (solo en esta sesión, no persisten, no afectan otras secciones)
   const [localExtraCurs, setLocalExtraCurs] = React.useState([]);
   const [showAddForm, setShowAddForm] = React.useState(false);
-  const [addForm, setAddForm] = React.useState({ code: "", name: "", symbol: "", rateToUSD: "", type: "fiat" });
+  const [addForm, setAddForm] = React.useState({ code: "", name: "", symbol: "", perUSD: "", type: "fiat" });
   // Construir lista de divisas con las cotizaciones locales (sin archivar/eliminar) + extras locales
   const baseCurs = S.currencies.filter(c => !c.archived).map(c => ({ ...c, rateToUSD: localRates[c.id] ?? c.rateToUSD }));
   const curs = [...baseCurs, ...localExtraCurs.map(c => ({ ...c, rateToUSD: localRates[c.id] ?? c.rateToUSD }))];
@@ -2419,13 +2499,14 @@ function Divisas({ S }) {
     const code = addForm.code.trim().toUpperCase();
     const name = addForm.name.trim();
     const symbol = addForm.symbol.trim() || code;
-    const rate = parseFloat(addForm.rateToUSD);
-    if (!code || !name || !(rate > 0)) return;
+    const perUSD = parseFloat(addForm.perUSD);
+    if (!code || !name || !(perUSD > 0)) return;
+    const rate = 1 / perUSD;
     if (curs.find(c => c.id === code)) return; // ya existe
     const newCur = { id: code, code, name, symbol, rateToUSD: rate, type: addForm.type, color: "#6c757d", isLocal: true };
     setLocalExtraCurs(prev => [...prev, newCur]);
     setLocalRates(prev => ({ ...prev, [code]: rate }));
-    setAddForm({ code: "", name: "", symbol: "", rateToUSD: "", type: "fiat" });
+    setAddForm({ code: "", name: "", symbol: "", perUSD: "", type: "fiat" });
     setShowAddForm(false);
   };
   return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 16 } },
@@ -2444,7 +2525,7 @@ function Divisas({ S }) {
         React.createElement("input", { placeholder: "Símbolo", value: addForm.symbol, onChange: e => setAddForm(f => ({ ...f, symbol: e.target.value })), style: { ...st.input, width: 70, fontSize: 13 } })
       ),
       React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
-        React.createElement("input", { type: "number", placeholder: "Cotización en USD", value: addForm.rateToUSD, onChange: e => setAddForm(f => ({ ...f, rateToUSD: e.target.value })), style: { ...st.input, width: 160, fontSize: 13 }, step: "any", min: "0" }),
+        React.createElement("input", { type: "number", placeholder: "1 USD = ¿cuánto?", value: addForm.perUSD, onChange: e => setAddForm(f => ({ ...f, perUSD: e.target.value })), style: { ...st.input, width: 160, fontSize: 13 }, step: "any", min: "0" }),
         React.createElement("select", { value: addForm.type, onChange: e => setAddForm(f => ({ ...f, type: e.target.value })), style: { ...st.select, width: 90 } },
           React.createElement("option", { value: "fiat" }, "Fiat"),
           React.createElement("option", { value: "crypto" }, "Cripto")
