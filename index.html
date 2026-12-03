@@ -301,7 +301,7 @@ function App() {
   }, {
     id: "inversiones", label: "Inversiones"
   }, {
-    id: "divisas", label: "Divisas"
+    id: "divisas", label: "Conversiones"
   }];
   if (!loaded) {
     return React.createElement("div", {
@@ -2342,67 +2342,131 @@ function Inversiones({ S, dc, accBal, accBalIn, upd }) {
     React.createElement(InvStats, { S, dc, accBal, accBalIn, upd, accs: activeAccs, label: selAcc ? selAcc.name : "Todas", color: selAcc ? selAcc.color : C.blue })
   );
 }
-function Divisas({ S, upd, setModal }) {
-  const [showArchived, setShowArchived] = React.useState(false);
-  const [confirmDel, setConfirmDel] = React.useState(null);
-  const allCurs = S.currencies;
-  const activeCurs = allCurs.filter(c => !c.archived);
-  const archivedCurs = allCurs.filter(c => c.archived);
-  const curs = activeCurs;
+// LocalRateEditor: edita cotizaciones locales (solo para Divisas, no toca el estado global)
+function LocalRateEditor({ cur, localRates, setLocalRates }) {
+  const [edit, setEdit] = React.useState(false);
+  const [val, setVal] = React.useState("");
+  const bobRate = localRates["BOB"] || 0.1449;
+  const curRate = localRates[cur.id] || cur.rateToUSD;
+  // Cuántos BOB vale 1 unidad de esta divisa
+  const bobVal = cur.id !== "BOB" ? curRate / bobRate : 1;
+  const usdVal = curRate;
+  const isCrypto = cur.type === "crypto";
+  const dispBOB = cur.id !== "BOB" ? bobVal.toFixed(isCrypto ? 4 : 2) : null;
+  const dispUSD = usdVal.toFixed(isCrypto ? 6 : 4);
+  if (edit) {
+    const n = parseFloat(val);
+    const previewUSD = n > 0 ? (n * bobRate).toFixed(4) : null;
+    return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-end" } },
+      React.createElement("div", { style: { fontSize: 10, color: C.muted, marginBottom: 2 } }, "1 ", cur.code, cur.id === "BOB" ? " = ? USD" : " = ? Bs."),
+      React.createElement("div", { style: { display: "flex", gap: 4 } },
+        React.createElement("input", { autoFocus: true, type: "number", value: val, onChange: e => setVal(e.target.value), style: { ...st.input, width: 100, fontSize: 13, textAlign: "right" }, step: "any", min: "0" }),
+        React.createElement("button", {
+          onClick: () => {
+            if (n > 0) {
+              const newRate = cur.id === "BOB" ? n : n * bobRate;
+              setLocalRates(prev => ({ ...prev, [cur.id]: newRate }));
+            }
+            setEdit(false);
+          },
+          style: { ...st.btnPri, padding: "4px 8px" }
+        }, "✓"),
+        React.createElement("button", { onClick: () => setEdit(false), style: { ...st.btn, padding: "4px 8px" } }, "✕")
+      ),
+      cur.id !== "BOB" && previewUSD && React.createElement("div", { style: { fontSize: 10, color: C.green } }, "= $", previewUSD, " USD")
+    );
+  }
+  return React.createElement("div", { style: { textAlign: "right", cursor: "pointer" }, onClick: () => { setVal(dispBOB !== null ? dispBOB : dispUSD); setEdit(true); } },
+    React.createElement("div", { style: { fontSize: 13, fontWeight: 500, color: C.text } },
+      cur.id === "BOB" ? "$" + dispUSD : (dispBOB !== null ? "Bs. " + dispBOB : "$" + dispUSD)
+    ),
+    React.createElement("div", { style: { fontSize: 10, color: C.muted } },
+      cur.id === "BOB" ? "Bs. 1 ✏︎" : "= $" + dispUSD + " ✏︎"
+    )
+  );
+}
+function Divisas({ S }) {
+  // Cotizaciones locales: inicializadas desde S.currencies pero completamente independientes
+  // No usan `upd` — ningún cambio aquí afecta al estado global ni a otras secciones
+  const initRates = () => {
+    const r = {};
+    S.currencies.forEach(c => { r[c.id] = c.rateToUSD; });
+    return r;
+  };
+  const [localRates, setLocalRates] = React.useState(initRates);
+  // Divisas extra agregadas localmente (solo en esta sesión, no persisten, no afectan otras secciones)
+  const [localExtraCurs, setLocalExtraCurs] = React.useState([]);
+  const [showAddForm, setShowAddForm] = React.useState(false);
+  const [addForm, setAddForm] = React.useState({ code: "", name: "", symbol: "", rateToUSD: "", type: "fiat" });
+  // Construir lista de divisas con las cotizaciones locales (sin archivar/eliminar) + extras locales
+  const baseCurs = S.currencies.filter(c => !c.archived).map(c => ({ ...c, rateToUSD: localRates[c.id] ?? c.rateToUSD }));
+  const curs = [...baseCurs, ...localExtraCurs.map(c => ({ ...c, rateToUSD: localRates[c.id] ?? c.rateToUSD }))];
   const [calcAmt, setCalcAmt] = React.useState("1");
   const [calcFrom, setCalcFrom] = React.useState("USD");
-  const [calcTo, setCalcTo] = React.useState(activeCurs[0]?.id || "BOB");
+  const [calcTo, setCalcTo] = React.useState(curs[0]?.id || "BOB");
   const parsed = parseFloat(calcAmt) || 0;
-  const result = parsed > 0 ? cvt(parsed, calcFrom, calcTo, allCurs) : null;
-  const toCur = allCurs.find(c => c.id === calcTo);
+  const result = parsed > 0 ? cvt(parsed, calcFrom, calcTo, curs) : null;
+  const toCur = curs.find(c => c.id === calcTo);
   const dec = toCur?.type === "crypto" ? result && result < 0.01 ? 8 : 4 : 2;
-  const archiveCur = id => upd(s => { const c = s.currencies.find(x => x.id === id); if (c) c.archived = true; });
-  const restoreCur = id => upd(s => { const c = s.currencies.find(x => x.id === id); if (c) c.archived = false; });
-  const deleteCur = id => { upd(s => { s.currencies = s.currencies.filter(c => c.id !== id); }); setConfirmDel(null); };
+  const resetRates = () => setLocalRates(initRates());
+  const removeExtra = (id) => {
+    setLocalExtraCurs(prev => prev.filter(c => c.id !== id));
+    setLocalRates(prev => { const r = { ...prev }; delete r[id]; return r; });
+    if (calcFrom === id) setCalcFrom("USD");
+    if (calcTo === id) setCalcTo("BOB");
+  };
+  const submitAddForm = () => {
+    const code = addForm.code.trim().toUpperCase();
+    const name = addForm.name.trim();
+    const symbol = addForm.symbol.trim() || code;
+    const rate = parseFloat(addForm.rateToUSD);
+    if (!code || !name || !(rate > 0)) return;
+    if (curs.find(c => c.id === code)) return; // ya existe
+    const newCur = { id: code, code, name, symbol, rateToUSD: rate, type: addForm.type, color: "#6c757d", isLocal: true };
+    setLocalExtraCurs(prev => [...prev, newCur]);
+    setLocalRates(prev => ({ ...prev, [code]: rate }));
+    setAddForm({ code: "", name: "", symbol: "", rateToUSD: "", type: "fiat" });
+    setShowAddForm(false);
+  };
   return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 16 } },
-    React.createElement("div", { style: { display: "flex", justifyContent: "flex-end", gap: 8 } },
-      archivedCurs.length > 0 && React.createElement("button", { onClick: () => setShowArchived(o => !o), style: { ...st.btn, background: showArchived ? C.accent : "none", color: showArchived ? C.bg : C.text, fontSize: 12 } }, "📁 Archivadas (", archivedCurs.length, ")"),
-      React.createElement("button", { onClick: () => setModal({ type: "newCurrency" }), style: st.btnPri }, "+ Divisa")
+    React.createElement("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
+      React.createElement("div", { style: { fontSize: 12, color: C.muted } }, "Cotizaciones locales · solo afectan esta calculadora"),
+      React.createElement("div", { style: { display: "flex", gap: 8 } },
+        React.createElement("button", { onClick: () => setShowAddForm(v => !v), style: { ...st.btnPri, fontSize: 13, padding: "4px 11px" } }, "+"),
+        React.createElement("button", { onClick: resetRates, style: { ...st.btn, fontSize: 11, padding: "4px 10px" } }, "↺ Restablecer")
+      )
+    ),
+    showAddForm && React.createElement("div", { style: { ...st.card, background: C.bg, padding: 14, display: "flex", flexDirection: "column", gap: 10 } },
+      React.createElement("div", { style: { fontWeight: 500, fontSize: 13, marginBottom: 2 } }, "Nueva divisa (solo local)"),
+      React.createElement("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+        React.createElement("input", { placeholder: "Código (p.ej. EUR)", value: addForm.code, onChange: e => setAddForm(f => ({ ...f, code: e.target.value })), style: { ...st.input, width: 110, fontSize: 13 } }),
+        React.createElement("input", { placeholder: "Nombre", value: addForm.name, onChange: e => setAddForm(f => ({ ...f, name: e.target.value })), style: { ...st.input, flex: 1, minWidth: 120, fontSize: 13 } }),
+        React.createElement("input", { placeholder: "Símbolo", value: addForm.symbol, onChange: e => setAddForm(f => ({ ...f, symbol: e.target.value })), style: { ...st.input, width: 70, fontSize: 13 } })
+      ),
+      React.createElement("div", { style: { display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" } },
+        React.createElement("input", { type: "number", placeholder: "Cotización en USD", value: addForm.rateToUSD, onChange: e => setAddForm(f => ({ ...f, rateToUSD: e.target.value })), style: { ...st.input, width: 160, fontSize: 13 }, step: "any", min: "0" }),
+        React.createElement("select", { value: addForm.type, onChange: e => setAddForm(f => ({ ...f, type: e.target.value })), style: { ...st.select, width: 90 } },
+          React.createElement("option", { value: "fiat" }, "Fiat"),
+          React.createElement("option", { value: "crypto" }, "Cripto")
+        ),
+        React.createElement("button", { onClick: submitAddForm, style: { ...st.btnPri, padding: "6px 16px" } }, "Agregar"),
+        React.createElement("button", { onClick: () => setShowAddForm(false), style: { ...st.btn, padding: "6px 10px" } }, "✕")
+      )
     ),
     React.createElement("div", { style: st.card },
-      React.createElement("div", { style: { fontSize: 12, color: C.muted, marginBottom: 16 } }, "Cotizaciones relativas al dólar. Las nuevas divisas se buscan automáticamente."),
       curs.map(cur =>
-        React.createElement("div", { key: cur.id },
-          React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 14, padding: "13px 0", borderBottom: `1px solid ${C.border}` } },
-            React.createElement("div", { style: st.dot(cur.color) }),
-            React.createElement("div", { style: { flex: 1 } },
-              React.createElement("div", { style: { fontWeight: 500 } }, cur.name, " ", React.createElement("span", { style: { fontWeight: 400, color: C.muted } }, "(", cur.code, ")")),
-              React.createElement("div", { style: { fontSize: 11, color: cur.type === "crypto" ? "#c47c1a" : C.blue, marginTop: 2 } }, cur.type === "crypto" ? "Cripto" : "Fiat")
+        React.createElement("div", { key: cur.id, style: { display: "flex", alignItems: "center", gap: 14, padding: "13px 0", borderBottom: `1px solid ${C.border}` } },
+          React.createElement("div", { style: st.dot(cur.color) }),
+          React.createElement("div", { style: { flex: 1 } },
+            React.createElement("div", { style: { fontWeight: 500 } }, cur.name, " ", React.createElement("span", { style: { fontWeight: 400, color: C.muted } }, "(", cur.code, ")"),
+              cur.isLocal && React.createElement("span", { style: { fontSize: 10, color: C.muted, marginLeft: 6, background: C.bg, borderRadius: 4, padding: "1px 5px" } }, "local")
             ),
-            cur.id === "USD"
-              ? React.createElement("span", { style: { fontSize: 13, color: C.muted } }, "Base")
-              : React.createElement(RateEditor, { cur, upd, S }),
-            React.createElement("button", { onClick: () => archiveCur(cur.id), title: "Archivar", style: { border: "none", background: "none", cursor: "pointer", color: C.muted, fontSize: 14, padding: "2px 4px" } }, "📁"),
-            React.createElement("button", { onClick: () => setConfirmDel(confirmDel === cur.id ? null : cur.id), title: "Eliminar", style: { border: "none", background: "none", cursor: "pointer", color: C.red, fontSize: 14, padding: "2px 4px" } }, "🗑")
+            React.createElement("div", { style: { fontSize: 11, color: cur.type === "crypto" ? "#c47c1a" : C.blue, marginTop: 2 } }, cur.type === "crypto" ? "Cripto" : "Fiat")
           ),
-          confirmDel === cur.id && React.createElement("div", { style: { padding: "10px 12px", marginBottom: 8, background: "#fdf2f2", border: `1px solid ${C.red}33`, borderRadius: 8, display: "flex", alignItems: "center", gap: 8 } },
-            React.createElement("span", { style: { flex: 1, fontSize: 12, color: C.red } }, "¿Eliminar " + cur.name + "? Las cuentas que la usan quedarán sin divisa."),
-            React.createElement("button", { onClick: () => deleteCur(cur.id), style: { border: "none", background: C.red, color: "#fff", borderRadius: 6, padding: "5px 14px", fontSize: 12, cursor: "pointer", fontWeight: 600 } }, "Sí"),
-            React.createElement("button", { onClick: () => setConfirmDel(null), style: { border: `1px solid ${C.border}`, background: "none", borderRadius: 6, padding: "5px 14px", fontSize: 12, cursor: "pointer", color: C.text } }, "No")
-          )
-        )
-      ),
-      showArchived && archivedCurs.length > 0 && React.createElement("div", { style: { marginTop: 8, paddingTop: 8, borderTop: `1px solid ${C.border}` } },
-        React.createElement("div", { style: { fontSize: 11, color: C.muted, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 8 } }, "Archivadas"),
-        archivedCurs.map(cur =>
-          React.createElement("div", { key: cur.id },
-            React.createElement("div", { style: { display: "flex", alignItems: "center", gap: 10, padding: "9px 0", borderBottom: confirmDel === cur.id ? "none" : `1px solid ${C.border}`, opacity: 0.6 } },
-              React.createElement("div", { style: st.dot(cur.color) }),
-              React.createElement("div", { style: { flex: 1, fontSize: 13, color: C.muted } }, cur.name, " (", cur.code, ")"),
-              React.createElement("button", { onClick: () => restoreCur(cur.id), style: { ...st.btn, fontSize: 12, padding: "4px 12px" } }, "Restaurar"),
-              React.createElement("button", { onClick: () => setConfirmDel(confirmDel === cur.id ? null : cur.id), style: { border: "none", background: "none", cursor: "pointer", color: C.red, fontSize: 14, padding: "2px 4px" } }, "🗑")
-            ),
-            confirmDel === cur.id && React.createElement("div", { style: { marginBottom: 6, padding: "8px 10px", background: "#fdf2f2", borderRadius: 6, display: "flex", gap: 6, alignItems: "center", borderBottom: `1px solid ${C.border}` } },
-              React.createElement("span", { style: { fontSize: 11, color: C.red, flex: 1 } }, "¿Eliminar definitivamente?"),
-              React.createElement("button", { onClick: () => deleteCur(cur.id), style: { border: "none", background: C.red, color: "#fff", borderRadius: 5, padding: "3px 10px", fontSize: 11, cursor: "pointer", fontWeight: 600 } }, "Sí"),
-              React.createElement("button", { onClick: () => setConfirmDel(null), style: { border: `1px solid ${C.border}`, background: "none", borderRadius: 5, padding: "3px 10px", fontSize: 11, cursor: "pointer" } }, "No")
-            )
-          )
+          cur.id === "USD"
+            ? React.createElement("span", { style: { fontSize: 13, color: C.muted } }, "Base")
+            : React.createElement(LocalRateEditor, { cur, localRates, setLocalRates }),
+          cur.isLocal && React.createElement("button", { onClick: () => removeExtra(cur.id), style: { background: "none", border: "none", cursor: "pointer", color: C.muted, fontSize: 16, padding: "0 4px", lineHeight: 1 }, title: "Eliminar divisa local" }, "×")
         )
       )
     ),
@@ -2422,7 +2486,7 @@ function Divisas({ S, upd, setModal }) {
         curs.filter(c => c.id !== calcFrom).map(c => {
           const v = cvt(parsed, calcFrom, c.id, curs);
           const d = c.type === "crypto" ? v < 0.01 ? 8 : 4 : 2;
-          return React.createElement("div", { key: c.id, onClick: () => setCalcTo(c.id), style: { display: "flex", justifyContent: "space-between", cursor: "pointer", background: calcTo === c.id ? "#f4f3f0" : "transparent", borderRadius: 4, padding: "8px 6px", borderBottom: "1px solid #f4f3f0" } },
+          return React.createElement("div", { key: c.id, onClick: () => setCalcTo(c.id), style: { display: "flex", justifyContent: "space-between", cursor: "pointer", background: calcTo === c.id ? C.bg : "transparent", borderRadius: 4, padding: "8px 6px", borderBottom: `1px solid ${C.border}` } },
             React.createElement("span", { style: { fontSize: 13, color: C.muted, display: "flex", alignItems: "center", gap: 6 } }, React.createElement("span", { style: st.dot(c.color) }), c.name),
             React.createElement("span", { style: { fontSize: 13, fontWeight: 500 } }, c.symbol, v.toLocaleString("es-MX", { minimumFractionDigits: d, maximumFractionDigits: d }))
           );
@@ -2435,14 +2499,12 @@ function RateEditor({ cur, upd, S }) {
   const [edit, setEdit] = React.useState(false);
   const [val, setVal] = React.useState("");
   const bob = S?.currencies?.find(c => c.id === "BOB");
-  // Cuántos BOB vale 1 unidad de esta divisa
   const bobVal = bob ? cur.rateToUSD / bob.rateToUSD : null;
   const usdVal = cur.rateToUSD;
   const dispBOB = bobVal !== null ? bobVal.toFixed(cur.type === "crypto" ? 4 : 2) : null;
   const dispUSD = usdVal.toFixed(cur.type === "crypto" ? 6 : 4);
   if (edit) {
     const n = parseFloat(val);
-    // Usuario ingresa cuántos BOB vale 1 unidad → rateToUSD = n * bob.rateToUSD
     const previewUSD = bob && n > 0 ? (n * bob.rateToUSD).toFixed(4) : null;
     return React.createElement("div", { style: { display: "flex", flexDirection: "column", gap: 4, alignItems: "flex-end" } },
       React.createElement("div", { style: { fontSize: 10, color: C.muted, marginBottom: 2 } }, "1 ", cur.code, " = ? Bs."),
